@@ -166,11 +166,12 @@ function doGet(e) {
     const attSheet = ss.getSheetByName("DiemDanh");
     const attData = readAttendanceFromSheet(attSheet);
 
-    // 4. LẤY DANH SÁCH CẦU THỦ TỰ THÊM TỪ ADMIN (TAB CauThu)
+    // 4. LẤY DANH SÁCH CẦU THỦ TỰ THÊM TỪ ADMIN (TAB CauThu) & CẦU THỦ ĐÃ XÓA (CauHinh)
     const customPlayers = readPlayersFromSheet(ss);
+    const hiddenPlayers = readHiddenPlayersFromSheet(ss);
 
     // 5. TÍNH TOÁN BẢNG THỐNG KÊ CẦU THỦ
-    const playerStats = computePlayerStats(matchData, attData);
+    const playerStats = computePlayerStats(matchData, attData, hiddenPlayers);
 
     // 6. LẤY DANH SÁCH CÚP & KHOẢNH KHẮC & ẢNH BÌA
     const trophies = readTrophiesFromSheet(ss);
@@ -192,6 +193,7 @@ function doGet(e) {
       attendance: attData,
       requests: reqData,
       players: customPlayers,
+      hiddenPlayers: hiddenPlayers,
       playerStats: playerStats,
       trophies: trophies,
       moments: moments,
@@ -751,6 +753,17 @@ function doPost(e) {
         }
       }
 
+      // Xóa dòng trùng tên nếu đã tồn tại trước đó, hoặc thêm mới
+      const pNorm = normalizeStr(pName);
+      const lastRow = sheet.getLastRow();
+      if (lastRow > 1) {
+        for (let i = lastRow; i >= 2; i--) {
+          if (normalizeStr(sheet.getRange(i, 1).getValue()) === pNorm) {
+            sheet.deleteRow(i);
+          }
+        }
+      }
+
       sheet.appendRow([
         pName,
         pNum,
@@ -762,10 +775,15 @@ function doPost(e) {
         Utilities.formatDate(new Date(), "GMT+7", "HH:mm dd/MM/yyyy")
       ]);
 
+      // Gỡ khỏi danh sách cầu thủ đã ẩn nếu từng bị xóa trước đó
+      let hiddenList = readHiddenPlayersFromSheet(ss);
+      hiddenList = hiddenList.filter(h => normalizeStr(h) !== pNorm);
+      saveHiddenPlayersToSheet(ss, hiddenList);
+
       try {
         const currentMatches = readMatchesFromSheet(findMatchSheet(ss));
         const currentAtt = readAttendanceFromSheet(ss.getSheetByName("DiemDanh"));
-        syncPlayerStatsSheet(ss, computePlayerStats(currentMatches, currentAtt));
+        syncPlayerStatsSheet(ss, computePlayerStats(currentMatches, currentAtt, hiddenList));
       } catch (syncErr) {}
 
       return jsonResponse({
@@ -782,29 +800,60 @@ function doPost(e) {
     if (action === "delete_player") {
       let sheet = ss.getSheetByName("CauThu");
       const targetName = String(data.name || "").trim();
+      const baseName = String(data.baseName || "").trim();
       const targetNorm = normalizeStr(targetName);
+      const baseNorm = normalizeStr(baseName);
       let isDeleted = false;
 
-      if (sheet && sheet.getLastRow() > 1 && targetNorm) {
+      if (sheet && sheet.getLastRow() > 1 && (targetNorm || baseNorm)) {
         // Quét từ dưới lên để xóa sạch tất cả các hàng trùng tên
         for (let i = sheet.getLastRow(); i >= 2; i--) {
           const rowVal = String(sheet.getRange(i, 1).getValue() || "").trim();
-          if (normalizeStr(rowVal) === targetNorm) {
+          const rNorm = normalizeStr(rowVal);
+          if ((targetNorm && rNorm === targetNorm) || (baseNorm && rNorm === baseNorm)) {
             sheet.deleteRow(i);
             isDeleted = true;
           }
         }
       }
 
+      // Lưu vào danh sách ẩn trên tab CauHinh để mọi thiết bị/trang web đều ẩn đồng bộ
+      let hiddenList = readHiddenPlayersFromSheet(ss);
+      if (targetName && !hiddenList.some(h => normalizeStr(h) === targetNorm)) {
+        hiddenList.push(targetName);
+      }
+      if (baseName && !hiddenList.some(h => normalizeStr(h) === baseNorm)) {
+        hiddenList.push(baseName);
+      }
+      saveHiddenPlayersToSheet(ss, hiddenList);
+
       try {
         const currentMatches = readMatchesFromSheet(findMatchSheet(ss));
         const currentAtt = readAttendanceFromSheet(ss.getSheetByName("DiemDanh"));
-        syncPlayerStatsSheet(ss, computePlayerStats(currentMatches, currentAtt));
+        syncPlayerStatsSheet(ss, computePlayerStats(currentMatches, currentAtt, hiddenList));
       } catch (syncErr) {}
 
       return jsonResponse({
-        status: isDeleted ? "success" : "not_found",
-        message: isDeleted ? "Đã xóa cầu thủ khỏi danh sách" : "Không tìm thấy cầu thủ trên sheet"
+        status: "success",
+        message: isDeleted ? "Đã xóa cầu thủ khỏi danh sách" : "Đã ẩn cầu thủ khỏi đội bóng trên toàn hệ thống",
+        hiddenPlayers: hiddenList
+      });
+    }
+
+    // ---------------------------------------------------------------------
+    // G1b. KHÔI PHỤC ĐỘI HÌNH GỐC (BỎ ẨN TOÀN BỘ CẦU THỦ ĐÃ XÓA)
+    // ---------------------------------------------------------------------
+    if (action === "restore_squad") {
+      saveHiddenPlayersToSheet(ss, []);
+      try {
+        const currentMatches = readMatchesFromSheet(findMatchSheet(ss));
+        const currentAtt = readAttendanceFromSheet(ss.getSheetByName("DiemDanh"));
+        syncPlayerStatsSheet(ss, computePlayerStats(currentMatches, currentAtt, []));
+      } catch (syncErr) {}
+      return jsonResponse({
+        status: "success",
+        message: "Đã khôi phục toàn bộ đội hình gốc trên hệ thống",
+        hiddenPlayers: []
       });
     }
 
@@ -894,10 +943,22 @@ function doPost(e) {
         ]);
       }
 
+      // Cập nhật hiddenPlayers nếu đổi tên cầu thủ gốc hoặc mở khóa cầu thủ mới
+      let hiddenList = readHiddenPlayersFromSheet(ss);
+      hiddenList = hiddenList.filter(h => normalizeStr(h) !== newNorm);
+      const baseName = String(data.baseName || "").trim();
+      if (oldNorm && newNorm && oldNorm !== newNorm && baseName) {
+        const bNorm = normalizeStr(baseName);
+        if (!hiddenList.some(h => normalizeStr(h) === bNorm)) {
+          hiddenList.push(baseName);
+        }
+      }
+      saveHiddenPlayersToSheet(ss, hiddenList);
+
       try {
         const currentMatches = readMatchesFromSheet(findMatchSheet(ss));
         const currentAtt = readAttendanceFromSheet(ss.getSheetByName("DiemDanh"));
-        syncPlayerStatsSheet(ss, computePlayerStats(currentMatches, currentAtt));
+        syncPlayerStatsSheet(ss, computePlayerStats(currentMatches, currentAtt, hiddenList));
       } catch (syncErr) {}
 
       return jsonResponse({
@@ -938,7 +999,7 @@ function doPost(e) {
         }
       }
 
-      if (rawName && newPhotoUrl) {
+      if (rawName && (newPhotoUrl || data.resetPhoto === true || data.photo === "")) {
         const lastRow = sheet.getLastRow();
         let found = false;
         if (lastRow > 1) {
@@ -951,7 +1012,7 @@ function doPost(e) {
             }
           }
         }
-        if (!found) {
+        if (!found && newPhotoUrl) {
           sheet.appendRow([
             rawName,
             data.num || "#",
@@ -1485,7 +1546,7 @@ function readPlayersFromSheet(ss) {
 // =========================================================================
 // 9. TÍNH TOÁN VÀ ĐỒNG BỘ THỐNG KÊ CẦU THỦ VÀO TAB "ThongKeCauThu"
 // =========================================================================
-function computePlayerStats(matchData, attData) {
+function computePlayerStats(matchData, attData, hiddenPlayers) {
   let roster = [
     { name: "N73", num: "C", pos: "Coach / HLV Trưởng", baseGoals: 0, baseAttended: 0, baseAbsent: 0 },
     { name: "Thôi Nghé", num: "27", pos: "Tiền vệ Trung tâm", baseGoals: 0, baseAttended: 0, baseAbsent: 0 },
@@ -1501,9 +1562,15 @@ function computePlayerStats(matchData, attData) {
     { name: "MMO", num: "00", pos: "Đội Trưởng", baseGoals: 0, baseAttended: 0, baseAbsent: 0 }
   ];
 
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let hiddenList = Array.isArray(hiddenPlayers) ? hiddenPlayers : [];
+  if (!Array.isArray(hiddenPlayers)) {
+    try { hiddenList = readHiddenPlayersFromSheet(ss); } catch (e) {}
+  }
+  const hiddenSet = new Set(hiddenList.map(h => normalizeStr(h)).filter(Boolean));
+
   // Nạp thêm hoặc cập nhật cầu thủ từ tab CauThu (khớp chính xác cầu thủ cốt lõi)
   try {
-    const ss = SpreadsheetApp.getActiveSpreadsheet();
     const customList = readPlayersFromSheet(ss);
     customList.forEach(cp => {
       const cpNorm = normalizeStr(cp.name);
@@ -1515,6 +1582,8 @@ function computePlayerStats(matchData, attData) {
       }
     });
   } catch (e) {}
+
+  roster = roster.filter(p => !hiddenSet.has(normalizeStr(p.name)));
 
   // 1. Tính bàn thắng từ các trận FINISHED
   const goalsMap = {};
@@ -1552,9 +1621,11 @@ function computePlayerStats(matchData, attData) {
   });
 
   // Tự động bổ sung bất kỳ thành viên mới nào có trong dữ liệu điểm danh mà chưa có trong danh sách cứng
-  const existingNames = roster.map(p => p.name.toLowerCase());
+  const existingNames = roster.map(p => normalizeStr(p.name));
   for (const [pName, rec] of Object.entries(attMap)) {
-    if (!existingNames.some(en => en.includes(pName) || pName.includes(en))) {
+    const pNorm = normalizeStr(pName);
+    if (!pNorm || hiddenSet.has(pNorm)) continue;
+    if (!existingNames.some(en => en.includes(pNorm) || pNorm.includes(en))) {
       roster.push({
         name: pName,
         num: "#",
@@ -1563,7 +1634,7 @@ function computePlayerStats(matchData, attData) {
         baseAttended: 0,
         baseAbsent: 0
       });
-      existingNames.push(pName);
+      existingNames.push(pNorm);
     }
   }
 
@@ -1812,15 +1883,66 @@ function readHighlightsConfigFromSheet(ss) {
   const sheet = ss.getSheetByName("CauHinh");
   if (!sheet || sheet.getLastRow() <= 1) return null;
 
+  const allowedKeys = ["trophiesCover", "tacticsCover", "matchdayCover"];
   const lastRow = sheet.getLastRow();
   const rows = sheet.getRange(2, 1, lastRow - 1, 2).getValues();
   const cfg = {};
   for (let i = 0; i < rows.length; i++) {
     const k = String(rows[i][0] || "").trim();
     const v = String(rows[i][1] || "").trim();
-    if (k && v) cfg[k] = v;
+    if (k && v && allowedKeys.indexOf(k) !== -1) cfg[k] = v;
   }
   return Object.keys(cfg).length > 0 ? cfg : null;
+}
+
+function readHiddenPlayersFromSheet(ss) {
+  if (!ss) return [];
+  const sheet = ss.getSheetByName("CauHinh");
+  if (!sheet || sheet.getLastRow() <= 1) return [];
+
+  const lastRow = sheet.getLastRow();
+  const rows = sheet.getRange(2, 1, lastRow - 1, 2).getValues();
+  for (let i = 0; i < rows.length; i++) {
+    const k = String(rows[i][0] || "").trim();
+    if (k === "hiddenPlayers") {
+      try {
+        const parsed = JSON.parse(String(rows[i][1] || "[]"));
+        return Array.isArray(parsed) ? parsed : [];
+      } catch (e) {
+        return [];
+      }
+    }
+  }
+  return [];
+}
+
+function saveHiddenPlayersToSheet(ss, hiddenList) {
+  if (!ss) return false;
+  let sheet = ss.getSheetByName("CauHinh");
+  if (!sheet) {
+    sheet = ss.insertSheet("CauHinh");
+    sheet.appendRow(["Khoá Cấu Hình", "Giá Trị", "Mô Tả", "Cập Nhật Lúc"]);
+    sheet.getRange(1, 1, 1, 4).setFontWeight("bold").setBackground("#0284c7").setFontColor("#ffffff");
+    sheet.setFrozenRows(1);
+  }
+
+  const cleanList = Array.isArray(hiddenList) ? hiddenList : [];
+  const valStr = JSON.stringify(cleanList);
+  const nowStr = Utilities.formatDate(new Date(), "GMT+7", "HH:mm dd/MM/yyyy");
+
+  const lastRow = sheet.getLastRow();
+  if (lastRow > 1) {
+    const rows = sheet.getRange(2, 1, lastRow - 1, 2).getValues();
+    for (let i = 0; i < rows.length; i++) {
+      if (String(rows[i][0] || "").trim() === "hiddenPlayers") {
+        sheet.getRange(i + 2, 2).setValue(valStr);
+        sheet.getRange(i + 2, 4).setValue(nowStr);
+        return true;
+      }
+    }
+  }
+  sheet.appendRow(["hiddenPlayers", valStr, "Danh sách cầu thủ đã xóa/ẩn khỏi đội", nowStr]);
+  return true;
 }
 
 function saveHighlightsConfigToSheet(ss, cfg) {

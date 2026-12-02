@@ -3922,21 +3922,26 @@
             localStorage.setItem("mmo_cloud_attendance", JSON.stringify(allAttendance));
           } catch (e) {}
 
-          // Đồng bộ danh sách cầu thủ từ Google Sheet (Khử trùng lặp & nhận diện cầu thủ gốc)
-          if (data.players && Array.isArray(data.players)) {
-            let customList = [];
+          // Đồng bộ danh sách cầu thủ đã ẩn/xóa từ Google Sheet (nếu backend trả về)
+          if (data && Array.isArray(data.hiddenPlayers)) {
             try {
-              customList = JSON.parse(localStorage.getItem("mmo_custom_players")) || [];
+              localStorage.setItem("mmo_hidden_players", JSON.stringify(data.hiddenPlayers));
             } catch (e) {}
+          }
+
+          // Đồng bộ danh sách cầu thủ từ Google Sheet (Khử trùng lặp, đối soát xóa & nhận diện cầu thủ gốc)
+          if (data && Array.isArray(data.players)) {
+            let oldCustomList = [];
+            try {
+              oldCustomList = JSON.parse(localStorage.getItem("mmo_custom_players")) || [];
+            } catch (e) {}
+
+            // Giữ lại các cầu thủ mượn ngoài cục bộ (isGuest) nếu có
+            const guestPlayers = oldCustomList.filter(p => p && p.isGuest);
 
             let photoOverrides = {};
             try {
               photoOverrides = JSON.parse(localStorage.getItem("mmo_player_photos")) || {};
-            } catch (e) {}
-
-            let infoOverrides = {};
-            try {
-              infoOverrides = JSON.parse(localStorage.getItem("mmo_player_info_overrides")) || {};
             } catch (e) {}
 
             // Lọc trùng lặp từ Google Sheet (lấy bản ghi mới nhất của mỗi cầu thủ)
@@ -3952,6 +3957,9 @@
               }
             }
 
+            const newCustomList = [...guestPlayers];
+            const newInfoOverrides = {};
+
             uniqueCloudPlayers.forEach(cp => {
               if (!cp || !cp.name) return;
               const cpNorm = normalizePlayerName(cp.name);
@@ -3961,7 +3969,7 @@
 
               if (coreMatch) {
                 // Cập nhật thông tin đè trực tiếp vào cầu thủ gốc, không bao giờ tạo thẻ mới
-                infoOverrides[coreMatch.name] = {
+                newInfoOverrides[coreMatch.name] = {
                   name: cp.name,
                   num: (cp.num !== undefined && String(cp.num).trim() !== "") ? String(cp.num).trim() : coreMatch.num,
                   pos: cp.pos || cp.role || coreMatch.pos,
@@ -3972,31 +3980,36 @@
                 if (cp.photo) {
                   photoOverrides[coreMatch.name] = formatDriveImageUrl(cp.photo);
                   photoOverrides[cp.name] = formatDriveImageUrl(cp.photo);
+                } else {
+                  delete photoOverrides[coreMatch.name];
+                  delete photoOverrides[cp.name];
                 }
               } else {
                 // Cầu thủ tự thêm mới (Custom Player)
                 if (cp.photo) {
                   photoOverrides[cp.name] = formatDriveImageUrl(cp.photo);
-                }
-                const idx = customList.findIndex(item => normalizePlayerName(item.name) === cpNorm);
-                if (idx === -1) {
-                  customList.push(cp);
                 } else {
-                  customList[idx] = { ...customList[idx], ...cp };
+                  delete photoOverrides[cp.name];
+                }
+                const guestConflictIdx = newCustomList.findIndex(item => normalizePlayerName(item.name) === cpNorm);
+                if (guestConflictIdx === -1) {
+                  newCustomList.push(cp);
+                } else {
+                  newCustomList[guestConflictIdx] = { ...newCustomList[guestConflictIdx], ...cp };
                 }
               }
             });
 
-            // Dọn sạch customList: loại bỏ bất kỳ tên nào trùng với cầu thủ cốt lõi
-            customList = customList.filter(cp => {
+            // Dọn sạch newCustomList: loại bỏ bất kỳ tên nào trùng với cầu thủ cốt lõi
+            const cleanCustomList = newCustomList.filter(cp => {
               if (!cp || !cp.name) return false;
               const cpNorm = normalizePlayerName(cp.name);
               return !MMO_BASE_ROSTER.some(bp => normalizePlayerName(bp.name) === cpNorm);
             });
 
-            localStorage.setItem("mmo_custom_players", JSON.stringify(customList));
+            localStorage.setItem("mmo_custom_players", JSON.stringify(cleanCustomList));
             localStorage.setItem("mmo_player_photos", JSON.stringify(photoOverrides));
-            localStorage.setItem("mmo_player_info_overrides", JSON.stringify(infoOverrides));
+            localStorage.setItem("mmo_player_info_overrides", JSON.stringify(newInfoOverrides));
           }
 
           // Auto-heal: Trận đấu không có tỉ số hoặc sắp tới tuyệt đối không gán FINISHED
@@ -6359,6 +6372,15 @@
       customList = customList.filter(p => p.name.toLowerCase() !== name.toLowerCase());
       customList.push(newPlayer);
       localStorage.setItem("mmo_custom_players", JSON.stringify(customList));
+
+      // Gỡ khỏi danh sách ẩn nếu cầu thủ này từng bị xóa trước đó
+      try {
+        const normAdded = normalizePlayerName(name);
+        let hiddenPlayers = JSON.parse(localStorage.getItem("mmo_hidden_players")) || [];
+        hiddenPlayers = hiddenPlayers.filter(h => normalizePlayerName(h) !== normAdded);
+        localStorage.setItem("mmo_hidden_players", JSON.stringify(hiddenPlayers));
+      } catch (e) {}
+
       localStorage.setItem("mmo_player_sync", String(Date.now()));
       localStorage.setItem("mmo_matches_updated_ts", String(Date.now()));
 
@@ -6605,7 +6627,8 @@
           body: JSON.stringify({
             action: "update_player_photo",
             name: playerName,
-            photo: ""
+            photo: "",
+            resetPhoto: true
           })
         });
       } catch (e) {}
@@ -6873,10 +6896,12 @@
       const payload = {
         action: "edit_player",
         oldName: oldName,
+        baseName: corePlayerMatch ? corePlayerMatch.name : "",
         name: newName,
         num: newNum,
         pos: newPos,
         photo: isPhotoReset ? "" : finalPhoto,
+        resetPhoto: isPhotoReset,
         baseGoals: adjustedBaseGoals,
         baseAttended: newAttended,
         baseAbsent: 0
@@ -6911,12 +6936,38 @@
 
       const normTarget = normalizePlayerName(name);
 
+      // Xác định nếu cầu thủ này thuộc đội hình gốc (MMO_BASE_ROSTER) hoặc từng được đổi tên từ cầu thủ gốc
+      let infoOverrides = {};
+      try {
+        infoOverrides = JSON.parse(localStorage.getItem("mmo_player_info_overrides")) || {};
+      } catch (err) {}
+
+      let coreBaseName = "";
+      const directCore = MMO_BASE_ROSTER.find(bp => normalizePlayerName(bp.name) === normTarget);
+      if (directCore) {
+        coreBaseName = directCore.name;
+      } else {
+        for (const [k, ovr] of Object.entries(infoOverrides)) {
+          if (ovr && normalizePlayerName(ovr.name) === normTarget) {
+            const matchedCore = MMO_BASE_ROSTER.find(bp => normalizePlayerName(bp.name) === normalizePlayerName(k));
+            if (matchedCore) {
+              coreBaseName = matchedCore.name;
+              break;
+            }
+          }
+        }
+      }
+      const normCoreBase = normalizePlayerName(coreBaseName);
+
       // 1. Xóa trong custom players nếu có
       let customList = [];
       try {
         customList = JSON.parse(localStorage.getItem("mmo_custom_players")) || [];
       } catch (err) {}
-      customList = customList.filter(p => normalizePlayerName(p.name) !== normTarget);
+      customList = customList.filter(p => {
+        const pn = normalizePlayerName(p && p.name);
+        return pn !== normTarget && (!normCoreBase || pn !== normCoreBase);
+      });
       localStorage.setItem("mmo_custom_players", JSON.stringify(customList));
 
       // Xóa trong guest players nếu có
@@ -6924,6 +6975,16 @@
       try { guestList = JSON.parse(localStorage.getItem("mmo_guest_players")) || []; } catch(e) {}
       guestList = guestList.filter(p => normalizePlayerName(p.name) !== normTarget);
       localStorage.setItem("mmo_guest_players", JSON.stringify(guestList));
+
+      // Xóa trong infoOverrides nếu có
+      for (const k of Object.keys(infoOverrides)) {
+        const kn = normalizePlayerName(k);
+        const on = infoOverrides[k] ? normalizePlayerName(infoOverrides[k].name) : "";
+        if (kn === normTarget || on === normTarget || (normCoreBase && (kn === normCoreBase || on === normCoreBase))) {
+          delete infoOverrides[k];
+        }
+      }
+      localStorage.setItem("mmo_player_info_overrides", JSON.stringify(infoOverrides));
 
       // 2. Thêm vào danh sách ẩn mmo_hidden_players (áp dụng cho cả cầu thủ cũ và mới)
       let hiddenPlayers = [];
@@ -6933,6 +6994,9 @@
       if (!hiddenPlayers.some(h => normalizePlayerName(h) === normTarget)) {
         hiddenPlayers.push(name);
       }
+      if (coreBaseName && !hiddenPlayers.some(h => normalizePlayerName(h) === normCoreBase)) {
+        hiddenPlayers.push(coreBaseName);
+      }
       localStorage.setItem("mmo_hidden_players", JSON.stringify(hiddenPlayers));
 
       // 3. Xóa ảnh override nếu có
@@ -6941,8 +7005,10 @@
         photoOverrides = JSON.parse(localStorage.getItem("mmo_player_photos")) || {};
       } catch (err) {}
       delete photoOverrides[name];
+      if (coreBaseName) delete photoOverrides[coreBaseName];
       for (const k of Object.keys(photoOverrides)) {
-        if (normalizePlayerName(k) === normTarget) delete photoOverrides[k];
+        const kn = normalizePlayerName(k);
+        if (kn === normTarget || (normCoreBase && kn === normCoreBase)) delete photoOverrides[k];
       }
       localStorage.setItem("mmo_player_photos", JSON.stringify(photoOverrides));
       localStorage.setItem("mmo_player_sync", String(Date.now()));
@@ -6961,7 +7027,8 @@
           headers: { "Content-Type": "text/plain;charset=utf-8" },
           body: JSON.stringify({
             action: "delete_player",
-            name: name
+            name: name,
+            baseName: coreBaseName
           })
         });
       } catch (e) {}
@@ -6970,7 +7037,7 @@
     // ========================================
     // KHÔI PHỤC ĐỘI HÌNH GỐC BAN ĐẦU
     // ========================================
-    function handleRestoreSquad() {
+    async function handleRestoreSquad() {
       if (!confirm("Bạn có chắc muốn khôi phục lại toàn bộ các cầu thủ cũ (bỏ ẩn danh sách)?")) return;
       localStorage.removeItem("mmo_hidden_players");
       localStorage.setItem("mmo_player_sync", String(Date.now()));
@@ -6978,6 +7045,15 @@
       renderPlayerStatsTable();
       renderScorerChips();
       showToast("✓ Đã khôi phục đầy đủ đội hình gốc ban đầu!", "success");
+
+      try {
+        await fetch(API_URL, {
+          method: "POST",
+          mode: "no-cors",
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
+          body: JSON.stringify({ action: "restore_squad" })
+        });
+      } catch (e) {}
     }
 
     // ========================================

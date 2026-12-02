@@ -644,9 +644,11 @@ async function loadMatches() {
             syncAttendanceFromCloud(data.attendance);
         }
 
-        // ĐỒNG BỘ CẦU THỦ MỚI TỪ GOOGLE SHEET NẾU CÓ
-        if (data && data.players && Array.isArray(data.players)) {
-            syncCustomPlayers(data.players);
+        // ĐỒNG BỘ CẦU THỦ & DANH SÁCH ẨN/XÓA TỪ GOOGLE SHEET
+        if (data && data.success === true) {
+            const cloudPlayers = Array.isArray(data.players) ? data.players : [];
+            const cloudHidden = Array.isArray(data.hiddenPlayers) ? data.hiddenPlayers : undefined;
+            syncCustomPlayers(cloudPlayers, cloudHidden, true);
         }
 
         // ĐỒNG BỘ PHÒNG TRUYỀN THỐNG CÚP TỪ GOOGLE SHEET
@@ -1193,7 +1195,7 @@ function getUnifiedSquadList() {
     return squad;
 }
 
-function syncCustomPlayers(cloudPlayers) {
+function syncCustomPlayers(cloudPlayers, cloudHiddenPlayers, isCloudSync = false) {
     let customList = [];
     try {
         customList = JSON.parse(localStorage.getItem("mmo_custom_players")) || [];
@@ -1209,8 +1211,18 @@ function syncCustomPlayers(cloudPlayers) {
         infoOverrides = JSON.parse(localStorage.getItem("mmo_player_info_overrides")) || {};
     } catch (e) {}
 
-    // Hợp nhất dữ liệu cầu thủ từ Google Sheets nếu có
-    if (Array.isArray(cloudPlayers) && cloudPlayers.length > 0) {
+    // Đồng bộ danh sách cầu thủ đã xóa/ẩn từ Google Sheet nếu có
+    if (isCloudSync && Array.isArray(cloudHiddenPlayers)) {
+        try {
+            localStorage.setItem("mmo_hidden_players", JSON.stringify(cloudHiddenPlayers));
+        } catch (e) {}
+    }
+
+    // Hợp nhất & đối soát dữ liệu cầu thủ từ Google Sheets (bao gồm cả trường hợp xóa sạch hoặc xóa bớt cầu thủ)
+    if (isCloudSync && Array.isArray(cloudPlayers)) {
+        // Giữ lại các cầu thủ mượn ngoài cục bộ (isGuest: true)
+        const guestPlayers = customList.filter(p => p && p.isGuest);
+
         // Lọc trùng lặp từ Google Sheet (chỉ giữ bản ghi mới nhất của mỗi cầu thủ)
         const uniqueCloudPlayers = [];
         const seenNames = new Set();
@@ -1223,6 +1235,9 @@ function syncCustomPlayers(cloudPlayers) {
                 uniqueCloudPlayers.unshift(cp);
             }
         }
+
+        const newCustomList = [...guestPlayers];
+        const newInfoOverrides = {};
 
         uniqueCloudPlayers.forEach(cp => {
             if (!cp || !cp.name) return;
@@ -1237,7 +1252,7 @@ function syncCustomPlayers(cloudPlayers) {
 
             if (coreMatch) {
                 // Cập nhật thông tin đè trực tiếp vào cầu thủ cốt lõi, KHÔNG tạo thêm cầu thủ mới
-                infoOverrides[coreMatch.baseName] = {
+                newInfoOverrides[coreMatch.baseName] = {
                     name: cp.name,
                     num: cp.num !== undefined ? String(cp.num).trim() : coreMatch.num,
                     pos: cp.pos || cp.role || coreMatch.role,
@@ -1249,24 +1264,54 @@ function syncCustomPlayers(cloudPlayers) {
                 if (cp.photo) {
                     photoOverrides[coreMatch.baseName] = formatDriveImageUrl(cp.photo);
                     photoOverrides[cp.name] = formatDriveImageUrl(cp.photo);
+                } else {
+                    delete photoOverrides[coreMatch.baseName];
+                    delete photoOverrides[cp.name];
                 }
             } else {
                 // Là cầu thủ tự thêm mới (Custom Player)
                 if (cp.photo) {
                     photoOverrides[cp.name] = formatDriveImageUrl(cp.photo);
-                }
-                const idx = customList.findIndex(item => normalizePlayerName(item.name) === cpNorm);
-                if (idx === -1) {
-                    customList.push(cp);
                 } else {
-                    customList[idx] = { ...customList[idx], ...cp };
+                    delete photoOverrides[cp.name];
+                }
+                const guestIdx = newCustomList.findIndex(item => normalizePlayerName(item.name) === cpNorm);
+                if (guestIdx === -1) {
+                    newCustomList.push(cp);
+                } else {
+                    newCustomList[guestIdx] = { ...newCustomList[guestIdx], ...cp };
                 }
             }
         });
 
+        // Dọn sạch newCustomList để không trùng với cầu thủ cốt lõi
+        const cleanCustomList = newCustomList.filter(cp => {
+            if (!cp || !cp.name) return false;
+            const cpNorm = normalizePlayerName(cp.name);
+            return !DEFAULT_CORE_PLAYERS.some(bp => normalizePlayerName(bp.baseName) === cpNorm);
+        });
+
+        try {
+            localStorage.setItem("mmo_custom_players", JSON.stringify(cleanCustomList));
+            localStorage.setItem("mmo_player_photos", JSON.stringify(photoOverrides));
+            localStorage.setItem("mmo_player_info_overrides", JSON.stringify(newInfoOverrides));
+        } catch (e) {}
+    } else if (!isCloudSync && Array.isArray(cloudPlayers) && cloudPlayers.length > 0) {
+        // Fallback nếu gọi trực tiếp với danh sách cầu thủ thủ công
+        cloudPlayers.forEach(cp => {
+            if (!cp || !cp.name) return;
+            const cpNorm = normalizePlayerName(cp.name);
+            const coreMatch = DEFAULT_CORE_PLAYERS.find(bp => normalizePlayerName(bp.baseName) === cpNorm);
+            if (coreMatch) {
+                infoOverrides[coreMatch.baseName] = { ...infoOverrides[coreMatch.baseName], ...cp };
+            } else {
+                const idx = customList.findIndex(item => normalizePlayerName(item.name) === cpNorm);
+                if (idx === -1) customList.push(cp);
+                else customList[idx] = { ...customList[idx], ...cp };
+            }
+        });
         try {
             localStorage.setItem("mmo_custom_players", JSON.stringify(customList));
-            localStorage.setItem("mmo_player_photos", JSON.stringify(photoOverrides));
             localStorage.setItem("mmo_player_info_overrides", JSON.stringify(infoOverrides));
         } catch (e) {}
     }
@@ -1872,7 +1917,7 @@ function updateTopScorers(matches) {
     try {
         hiddenPlayers = JSON.parse(localStorage.getItem("mmo_hidden_players")) || [];
     } catch (e) {}
-    const hiddenSet = new Set(hiddenPlayers.map(h => String(h).trim().toLowerCase()));
+    const hiddenSet = new Set(hiddenPlayers.map(h => normalizePlayerName(h)).filter(Boolean));
 
     let infoOverrides = {};
     try {
@@ -1882,7 +1927,7 @@ function updateTopScorers(matches) {
     // Khởi tạo bảng thành tích từ baseGoals của các cầu thủ trong đội hình
     const scorerCounts = {};
     for (const [name, meta] of Object.entries(MMO_ROSTER_INFO)) {
-        if (!name || hiddenSet.has(name.toLowerCase().trim())) continue;
+        if (!name || hiddenSet.has(normalizePlayerName(name))) continue;
         const nNorm = normalizePlayerName(name);
         const ovr = infoOverrides[name] || Object.entries(infoOverrides).find(([k]) => normalizePlayerName(k) === nNorm)?.[1];
         const base = resetTime > 0 ? 0 : (ovr && ovr.baseGoals !== undefined && !isNaN(Number(ovr.baseGoals)) ? Number(ovr.baseGoals) : (Number(meta && meta.baseGoals) || 0));
@@ -1893,7 +1938,7 @@ function updateTopScorers(matches) {
     try {
         const customList = JSON.parse(localStorage.getItem("mmo_custom_players")) || [];
         customList.forEach(cp => {
-            if (cp && cp.name && !hiddenSet.has(cp.name.toLowerCase().trim())) {
+            if (cp && cp.name && !hiddenSet.has(normalizePlayerName(cp.name))) {
                 if (scorerCounts[cp.name] === undefined) {
                     scorerCounts[cp.name] = resetTime > 0 ? 0 : (Number(cp.baseGoals) || 0);
                 }
@@ -1949,7 +1994,7 @@ function updateTopScorers(matches) {
             }
             if (matchedKey) {
                 scorerCounts[matchedKey] += goals;
-            } else if (!hiddenSet.has(norm)) {
+            } else if (!hiddenSet.has(normalizePlayerName(name))) {
                 scorerCounts[name] = (scorerCounts[name] || 0) + goals;
             }
         });
